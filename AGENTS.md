@@ -7,6 +7,10 @@ teaspoon-ide. The only AI backend is Ollama on `localhost:11434`.
 
 - `CHANGELOG.md` and `readme.md` are Japanese. There is no separate
   `README.ja.md` - `readme.md` is the single documentation file.
+- Never write backlog item numbers (L16, A-1, T32, ...) in
+  `CHANGELOG.md`, `readme.md`, or GitHub release notes - they are
+  internal IDs that end users cannot interpret. Describe the feature
+  itself instead.
 
 ## Verification
 
