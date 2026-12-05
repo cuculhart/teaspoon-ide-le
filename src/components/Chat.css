@@ -618,6 +618,14 @@
   color: var(--text-secondary);
 }
 
+/* Run-summary card (L18): generated telemetry, not a model reply -
+   quieter and dashed so it reads as a status card, not an answer. */
+.chat-message.run-summary .message-content {
+  border-style: dashed;
+  opacity: 0.85;
+  font-size: calc(var(--chat-font-size, 13px) * 0.92);
+}
+
 .ollama-offline-notice {
   display: flex;
   align-items: center;

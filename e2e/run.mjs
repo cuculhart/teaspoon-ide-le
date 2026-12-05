@@ -1440,6 +1440,112 @@ test('V-26 scoped run stops at a か。 question ending', async () => {
   } finally { await app.close() }
 })
 
+// V-27 (v1.5.0 L16): a plan-maintenance instruction scopes the run's
+// writes to the plan file - a WRITE to a code file is rejected with
+// feedback before any approval dialog, while a write to the plan
+// itself goes through normally.
+test('V-27 plan-maintenance run blocks code writes, allows the plan', async () => {
+  const tmp = mkTmp('tsp-v27-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  const planPath = path.join(proj, 'plan.md')
+  fs.writeFileSync(planPath, '# Plan\n- [ ] 1. build\n')
+  const { app, page } = await launchApp({ profileDir: mkTmp('tsp-prof-') })
+  try {
+    await openProject(page, proj)
+    const reqs = []
+    await mockModel(page, [
+      '// WRITE_FILE: code.js\nconst x = 1\n// END_WRITE_FILE',  // scope-rejected
+      '// READ_FILE: plan.md',                                  // re-read gate release
+      '// WRITE_FILE: plan.md\n# Plan\n- [ ] 1. build\n- [ ] 2. test\n// END_WRITE_FILE',
+      'V27_DONE',
+    ], reqs)
+    await sendChat(page, 'plan.md を整理して')
+    // Only the plan write may reach the approval dialog.
+    await page.waitForSelector('.file-edit-approval', { timeout: 60000 })
+    const items = await page.locator('.edit-item .file-path').allInnerTexts()
+    assert.deepStrictEqual(items.length, 1, `expected 1 approval item, got ${items.length}: ${items}`)
+    assert.ok(items[0].endsWith('plan.md'), `non-plan file reached approval: ${items}`)
+    await page.click('.approve-button')
+    await waitForMarker(page, 'V27_DONE')
+    assert.ok(reqs.some((r) => r.includes('limited to the plan file')),
+      'scope feedback was not sent to the model')
+    const msgs = await messagesText(page)
+    assert.ok(msgs.includes('スコープ外'), 'no out-of-scope notice:\n' + msgs)
+    assert.ok(!fs.existsSync(path.join(proj, 'code.js')),
+      'code.js was written in a plan-scoped run')
+    assert.ok(fs.readFileSync(planPath, 'utf8').includes('2. test'),
+      'plan edit did not apply')
+  } finally { await app.close() }
+})
+
+// V-28 (v1.5.0 L17): a correction instruction ("WBS番号が間違って
+// いる") that ends without an applied plan edit warns that the promised
+// fix never landed; a run that does edit the plan must not warn.
+test('V-28 unapplied plan correction warns; applied edit does not', async () => {
+  const tmp = mkTmp('tsp-v28-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  const planPath = path.join(proj, 'plan.md')
+  fs.writeFileSync(planPath, '# Plan\n- [ ] 3.1 wrong numbering\n- [ ] 3.2 next\n')
+  const { app, page } = await launchApp({ profileDir: mkTmp('tsp-prof-') })
+  const warning = '指摘された修正が'
+  try {
+    await openProject(page, proj)
+    const reqs = []
+    await mockModel(page, [
+      'V28_DONE',                                // no plan edit -> warn
+      '// READ_FILE: plan.md',                   // re-read gate release
+      '// EDIT_FILE: plan.md\n' +
+        '<<<<<<< SEARCH\n- [ ] 3.2 next\n=======\n- [ ] 3.2 next\n- [ ] 3.3 added\n' +
+        '>>>>>>> REPLACE\n// END_EDIT_FILE',      // plan edited -> no warn
+      'V28B_DONE',
+    ], reqs)
+    await sendChat(page, 'WBS番号が間違っている')
+    await waitForMarker(page, 'V28_DONE')
+    let msgs = await messagesText(page)
+    assert.ok(msgs.includes(warning),
+      'no unapplied-correction warning:\n' + msgs)
+    // Second turn with the same instruction: the model edits the plan.
+    await sendChat(page, 'WBS番号が間違っている')
+    await page.waitForSelector('.file-edit-approval', { timeout: 30000 })
+    await page.click('.approve-button')
+    await waitForMarker(page, 'V28B_DONE')
+    msgs = await messagesText(page)
+    assert.strictEqual(msgs.split(warning).length - 1, 1,
+      'a run that applied the plan edit still warned:\n' + msgs)
+    assert.ok(fs.readFileSync(planPath, 'utf8').includes('3.3 added'),
+      'plan edit did not apply')
+  } finally { await app.close() }
+})
+
+// V-29 (v1.5.0 L18): every run ends with a summary card naming the
+// stop reason and the changed files - a folded agent-run card must
+// not leave the run's outcome invisible.
+test('V-29 run end emits a summary card with reason and changes', async () => {
+  const tmp = mkTmp('tsp-v29-')
+  const proj = path.join(tmp, 'proj')
+  fs.mkdirSync(proj)
+  const { app, page } = await launchApp({ profileDir: mkTmp('tsp-prof-') })
+  try {
+    await openProject(page, proj)
+    await mockModel(page, [
+      '// WRITE_FILE: f.js\nconst x = 1\n// END_WRITE_FILE',
+      'V29_DONE',
+    ])
+    await sendChat(page, 'create f.js')
+    await page.waitForSelector('.file-edit-approval', { timeout: 30000 })
+    await page.click('.approve-button')
+    await waitForMarker(page, 'V29_DONE')
+    const summary = page.locator('.chat-message.run-summary')
+    assert.strictEqual(await summary.count(), 1, 'no run-summary card rendered')
+    const text = await summary.innerText()
+    assert.ok(text.includes('ラン結果'), 'summary missing title:\n' + text)
+    assert.ok(text.includes('完了'), 'summary missing stop reason:\n' + text)
+    assert.ok(text.includes('f.js'), 'summary missing changed file:\n' + text)
+  } finally { await app.close() }
+})
+
 // ---------- runner ----------
 
 async function main() {

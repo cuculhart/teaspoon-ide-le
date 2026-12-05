@@ -21,6 +21,7 @@ import { validateFileSyntax } from '../services/syntaxValidator'
 import {
   isPlanFileName, formatPlanDigest, newlyCheckedItems, itemFileRefs,
   refMatchesPath, justCompletedPhase, normPlanItemText, parsePlanItems,
+  planMaintenanceScope, planCorrectionRequest,
 } from '../services/planTracker'
 import { renderMarkdown, MARKDOWN_CSS } from '../utils/markdown'
 import './Chat.css'
@@ -53,6 +54,10 @@ interface Message {
   // the user but must never be sent back to the model - as a `model`
   // role entry it would look like the AI said the error text itself.
   isError?: boolean
+  // End-of-run summary card (L18): generated run telemetry, not
+  // something the model said - kept out of model-bound history like
+  // isError, flagged separately so it can be styled as its own card.
+  isRunSummary?: boolean
 }
 
 const formatLatency = (ms: number) => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`)
@@ -65,13 +70,13 @@ const stripNoteLines = (text: string) =>
     .filter((l) => !/^\s*(▶️|⚠️|📖|🔍|⏭️|↩️|✅)/u.test(l))
     .join('\n')
 
-// Turns that must stay out of model-bound history. `isError` marks
-// them going forward; the heuristic catches legacy histories saved
-// before the flag existed - an assistant bubble that is only an
-// "Error: ..."/"エラー: ..." line, with no raw output or actions, is a
-// failure bubble rather than a real model reply.
+// Turns that must stay out of model-bound history. `isError` and
+// `isRunSummary` mark them going forward; the heuristic catches legacy
+// histories saved before the flag existed - an assistant bubble that is
+// only an "Error: ..."/"エラー: ..." line, with no raw output or
+// actions, is a failure bubble rather than a real model reply.
 const isErrorMessage = (m: Message) =>
-  m.isError === true ||
+  m.isError === true || m.isRunSummary === true ||
   (m.role === 'assistant' && !m.rawContent && !m.actions?.length &&
     /^(Error|エラー):\s/.test(m.content.trim()))
 
@@ -534,13 +539,21 @@ async function parseAndExecuteFileCommands(
     pathFailStreak?: Map<string, number>
     // Paths the user chose to skip - further writes/edits bounce back.
     pathSkipped?: Set<string>
+    // A write/edit was rejected by the plan-maintenance scope (L16) -
+    // surfaced in the end-of-run summary's warning flag.
+    scopeBlocked?: boolean
   },
   // Ask (read-only) mode: WRITE_FILE/EDIT_FILE/RUN_COMMAND/CLOSE_PROJECT
   // are blocked before any approval prompt or disk/shell access.
   readOnly?: boolean,
   // Called each time an action lands so the step card grows live instead
   // of appearing only after every command in the step has finished.
-  onAction?: (actions: AgentAction[]) => void
+  onAction?: (actions: AgentAction[]) => void,
+  // Plan-maintenance scope (L16): when set, WRITE/EDIT commands whose
+  // resolved path is not the plan file are rejected with feedback
+  // instead of reaching the approval dialog. `only` is the resolved
+  // path when the user's instruction named a specific plan file.
+  writeScope?: { only?: string },
 ): Promise<CommandExecutionResult> {
   const { commands, docSpans } = findFileCommands(response)
 
@@ -881,6 +894,24 @@ async function parseAndExecuteFileCommands(
   const pendingRuns: { index: number; command: string }[] = []
   let blockedInAskMode = false
 
+  // Plan-maintenance scope (L16). The concrete targets are the file
+  // the user named (if any) plus the detected plan file; with neither
+  // known, any plan-named path is in scope so a "create a plan"
+  // instruction can pick its own filename.
+  const scopeTargets = writeScope
+    ? [writeScope.only, state?.planPath ?? undefined].filter((p): p is string => !!p)
+    : []
+  const inWriteScope = (absPath: string): boolean =>
+    !writeScope
+    || (scopeTargets.length > 0
+      ? scopeTargets.some((p) => gateKey(absPath) === gateKey(p))
+      : isPlanFileName(absPath))
+  const scopeLabel = writeScope?.only
+    ? pathRelativeToRoot(writeScope.only)
+    : state?.planPath
+      ? pathRelativeToRoot(state.planPath)
+      : null
+
   if (state) {
     state.editsAttempted = (state.editsAttempted ?? 0) +
       commands.filter(c => c.type === 'write' || c.type === 'edit').length
@@ -917,6 +948,21 @@ async function parseAndExecuteFileCommands(
         pushAction({ kind: 'write', label: i18nService.t('Rejected write to'), target: cmd.arg, status: 'failed', detail: resolved.error })
         feedback.push(`WRITE_FILE ${cmd.arg}: rejected - ${resolved.error}`)
         needsContinuation = true
+      } else if (!inWriteScope(resolved.path)) {
+        // L16: the run is scoped to plan-file maintenance - bounce code
+        // writes back with the reason instead of opening an approval
+        // dialog for a file the user never asked to change.
+        const rel = pathRelativeToRoot(resolved.path)
+        notes[i] = `⏭️ ${i18nService.t('Outside the plan-file scope of this run')}: WRITE_FILE ${rel}`
+        pushAction({ kind: 'notice', label: i18nService.t('Outside the plan-file scope of this run'), target: rel, status: 'rejected' })
+        feedback.push(
+          `WRITE_FILE ${rel}: rejected - this run is limited to the plan file` +
+          (scopeLabel ? ` (${scopeLabel})` : '') +
+          `. Do not write or edit code files now - finish the plan maintenance, ` +
+          `then tell the user to send a new instruction for code changes.`
+        )
+        needsContinuation = true
+        if (state) state.scopeBlocked = true
       } else if (state?.pathSkipped?.has(gateKey(resolved.path))) {
         // The user chose "skip" on this item at the repeated-failure
         // gate - bounce further writes to it back to the model.
@@ -964,6 +1010,19 @@ async function parseAndExecuteFileCommands(
         pushAction({ kind: 'edit', label: i18nService.t('Rejected edit to'), target: cmd.arg, status: 'failed', detail: resolved.error })
         feedback.push(`EDIT_FILE ${cmd.arg}: rejected - ${resolved.error}`)
         needsContinuation = true
+      } else if (!inWriteScope(resolved.path)) {
+        // Same plan-maintenance scope as WRITE_FILE above.
+        const rel = pathRelativeToRoot(resolved.path)
+        notes[i] = `⏭️ ${i18nService.t('Outside the plan-file scope of this run')}: EDIT_FILE ${rel}`
+        pushAction({ kind: 'notice', label: i18nService.t('Outside the plan-file scope of this run'), target: rel, status: 'rejected' })
+        feedback.push(
+          `EDIT_FILE ${rel}: rejected - this run is limited to the plan file` +
+          (scopeLabel ? ` (${scopeLabel})` : '') +
+          `. Do not write or edit code files now - finish the plan maintenance, ` +
+          `then tell the user to send a new instruction for code changes.`
+        )
+        needsContinuation = true
+        if (state) state.scopeBlocked = true
       } else if (state?.pathSkipped?.has(gateKey(resolved.path))) {
         // Same user-skip gate as WRITE_FILE above.
         const rel = pathRelativeToRoot(resolved.path)
@@ -2404,6 +2463,48 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
     // mysterious empty reply.
     let lastUsage: Message['tokens']
 
+    // L18: a user stop aborts the in-flight fetch and lands in catch,
+    // where the try-scoped loop state is unreachable - keep a snapshot
+    // of the counters the summary needs, refreshed on every loop step.
+    let runSnapshot: {
+      steps: number
+      attempted: number
+      applied: number
+      modified: string[]
+      warned: boolean
+    } | null = null
+    // End-of-run summary card (L18). Emitted on every normal run end
+    // and on user-stop: once the agent-run card folds, the user
+    // otherwise cannot tell the run finished, why it stopped, or what
+    // changed on disk.
+    const emitRunSummary = (d: {
+      reason: string
+      steps: number
+      attempted: number
+      applied: number
+      modified: string[]
+      warned: boolean
+    }) => {
+      const files = d.modified.length === 0
+        ? i18nService.t('no file changes')
+        : d.modified.length <= 6
+          ? d.modified.join(', ')
+          : i18nService.t('{n} files').replace('{n}', String(d.modified.length))
+      setMessages((prev) => [...prev, {
+        role: 'assistant',
+        content:
+          `📋 ${i18nService.t('Run result: {reason} - {steps} step(s), {applied}/{attempted} change(s) applied ({files}){warned}')
+            .replace('{reason}', d.reason)
+            .replace('{steps}', String(d.steps))
+            .replace('{applied}', String(d.applied))
+            .replace('{attempted}', String(d.attempted))
+            .replace('{files}', files)
+            .replace('{warned}', d.warned ? ` - ⚠️ ${i18nService.t('warnings issued')}` : '')}`,
+        timestamp: Date.now(),
+        isRunSummary: true,
+      }])
+    }
+
     try {
       // Get project context dynamically
       let context: string | undefined
@@ -2522,7 +2623,20 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
         phaseGate: null as { file: string; done: string; next: string } | null,
         pathFailStreak: new Map<string, number>(),
         pathSkipped: new Set<string>(),
+        scopeBlocked: false,
       }
+      // L16: a plan-maintenance instruction scopes this run's writes to
+      // the plan file - the observed failure mode is the model agreeing
+      // to tidy the plan and then starting to code anyway. Enforced in
+      // the command path (reject + feedback), not by instruction.
+      // Fail-open: only the narrow detected shape scopes the run.
+      const planScope = planMaintenanceScope(userMessage.content)
+      const writeScope = planScope
+        ? { only: planScope.namedPlan ? resolveFilePath(planScope.namedPlan).path : undefined }
+        : undefined
+      // L17: the user pointed out an error in the plan - verified at
+      // run end against the writes that actually landed.
+      const correctionRequested = planCorrectionRequest(userMessage.content)
       // The Settings guide is easy to miss - surface the same
       // recommendation once per session when the selected model's
       // working num_ctx is below its known-good value. The session-only
@@ -2570,6 +2684,14 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
       // both when the model claims success after the nudge and at run
       // end, where budget exhaustion can skip the nudge path entirely.
       let unresolvedWarned = false
+      // Set when the loop exits through the normal "no continuation"
+      // break - distinguishes a finished run from one that burned its
+      // step budget (the run summary's stop reason).
+      let endedNormally = false
+      // Warning balloons emitted this run - folded into the summary's
+      // "warnings issued" flag (L18).
+      let zeroChangeNoticed = false
+      let correctionWarned = false
       const warnUnresolvedEdit = () => {
         if (!agentState.unresolvedEdit || unresolvedWarned) return
         unresolvedWarned = true
@@ -2806,7 +2928,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
           && ((usage?.input ?? 0) + (usage?.output ?? 0)) >= numCtxLimit * 0.95
 
         const editsBefore = agentState.editsApplied ?? 0
-        const { display, feedback, needsContinuation, checkpoint, actions, blockedInAskMode, stopAtUserBoundary } = await parseAndExecuteFileCommands(response, requestApproval, requestCommandApproval, runCommandAndWait, userMessage.content, requestProject, requestProcessApproval, agentState, readOnly, (acts) => updateStep({ actions: [...acts] }))
+        const { display, feedback, needsContinuation, checkpoint, actions, blockedInAskMode, stopAtUserBoundary } = await parseAndExecuteFileCommands(response, requestApproval, requestCommandApproval, runCommandAndWait, userMessage.content, requestProject, requestProcessApproval, agentState, readOnly, (acts) => updateStep({ actions: [...acts] }), writeScope)
         if (blockedInAskMode) askModeBlocked = true
         if (controller.signal.aborted) break
         setStreamingText(null)
@@ -2817,6 +2939,15 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
           if (cpRoot) checkpointService.push(cpRoot, checkpoint)
         }
         lastStepRanCommands = feedback.length > 0
+        // L18: keep the abort path's summary data current - a user
+        // stop mid-fetch lands in catch where this state is gone.
+        runSnapshot = {
+          steps: step + 1,
+          attempted: agentState.editsAttempted ?? 0,
+          applied: agentState.editsApplied ?? 0,
+          modified: [...(agentState.modifiedFiles ?? [])],
+          warned: unresolvedWarned,
+        }
 
         const stepActions = actions ? [...actions] : []
         if (truncatedByLimit) {
@@ -2967,6 +3098,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
               `Do not emit any file commands.`
             continue
           }
+          endedNormally = true
           break
         }
 
@@ -3066,7 +3198,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
         const summaryLatencyMs = Math.round(performance.now() - summaryStart)
         // Last turn of the run: the code-shown nudge would only emit a
         // misleading "asking the model to retry" note, so pre-set it.
-        const { display: summaryDisplay, actions: summaryActions } = await parseAndExecuteFileCommands(summary, requestApproval, requestCommandApproval, runCommandAndWait, userMessage.content, requestProject, requestProcessApproval, { ...agentState, codeShownNudged: true }, readOnly)
+        const { display: summaryDisplay, actions: summaryActions } = await parseAndExecuteFileCommands(summary, requestApproval, requestCommandApproval, runCommandAndWait, userMessage.content, requestProject, requestProcessApproval, { ...agentState, codeShownNudged: true }, readOnly, undefined, writeScope)
         if (controller.signal.aborted) return
         setStreamingText(null)
         const summaryText = summaryDisplay || getSummaryStreamed()
@@ -3120,6 +3252,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
       } else if ((agentState.editsAttempted ?? 0) > 0
         && (agentState.editsApplied ?? 0) === 0
         && !askModeBlocked && !controller.signal.aborted) {
+        zeroChangeNoticed = true
         setMessages((prev) => [...prev, {
           role: 'assistant',
           content: `⚠️ ${i18nService.t('No file change was applied in this run - completion claims above may not match the disk.')}`,
@@ -3127,6 +3260,46 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
           isError: true,
         }])
       }
+
+      // L17: the user pointed out an error in the plan file - if the
+      // run ended without an applied change to it, the promised fix
+      // never landed. Warn instead of trusting the model's
+      // "修正します" prose (ask mode is exempt: writes are impossible
+      // there by design).
+      if (agentState.planPath && correctionRequested && !askModeBlocked
+        && !agentState.modifiedFiles?.has(pathRelativeToRoot(agentState.planPath))) {
+        correctionWarned = true
+        const planRel = pathRelativeToRoot(agentState.planPath)
+        setMessages((prev) => [...prev, {
+          role: 'assistant',
+          content: `⚠️ ${i18nService.t('The fix you pointed out was not applied to {path}.').replace('{path}', planRel)}`,
+          timestamp: Date.now(),
+          isError: true,
+        }])
+      }
+
+      // L18: every run closes with a summary card - warnings stay their
+      // own balloons above, the summary is a separate line stating why
+      // the run stopped and what actually changed on disk.
+      emitRunSummary({
+        reason: controller.signal.aborted
+          ? i18nService.t('Stopped by user')
+          : stagnantAborted
+            ? i18nService.t('Stopped: repeated identical replies')
+            : ctxExhaustedAborted
+              ? i18nService.t('Stopped: context window exhausted')
+              : boundaryStopped
+                ? i18nService.t('Stopped at a boundary')
+                : endedNormally
+                  ? i18nService.t('Completed')
+                  : i18nService.t('Stopped: step limit reached'),
+        steps: runSnapshot?.steps ?? 0,
+        attempted: agentState.editsAttempted ?? 0,
+        applied: agentState.editsApplied ?? 0,
+        modified: [...(agentState.modifiedFiles ?? [])],
+        warned: unresolvedWarned || zeroChangeNoticed || correctionWarned
+          || (agentState.scopeBlocked ?? false),
+      })
 
       // Compact older history into the rolling summary - keeps model
       // input bounded on long chats (fire-and-forget, Settings-gated).
@@ -3169,6 +3342,14 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
           timestamp: Date.now(),
           model: runLabel || undefined,
         }])
+      }
+      // L18: a user stop aborts the in-flight fetch and lands here,
+      // not in the normal end flow - still report what the run managed.
+      if (controller.signal.aborted && runSnapshot) {
+        emitRunSummary({
+          reason: i18nService.t('Stopped by user'),
+          ...runSnapshot,
+        })
       }
       setStreamingText(null)
       streamedRef.current = ''
@@ -3406,7 +3587,7 @@ const Chat: React.FC<ChatProps> = ({ onOpenSettings, chatFocus, onToggleFocus })
         ) : (
           <div
             key={item.index}
-            className={`chat-message ${item.m.role}`}
+            className={`chat-message ${item.m.role}${item.m.isRunSummary ? ' run-summary' : ''}`}
           >
             <div className="message-content">
               <div className="message-role">

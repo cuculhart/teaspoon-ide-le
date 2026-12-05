@@ -270,3 +270,56 @@ export function formatPlanDigest(
   }
   return body + '\n'
 }
+
+// ---- Plan-maintenance run scope (v1.5.0, backlog L16/L17) ----
+// Detection for "the user asked to fix/organize the plan, not to code".
+// Deliberately narrow and fail-open throughout: a false positive would
+// block real file work (L16) or accuse the model of skipping an edit it
+// was never asked to make (L17); a miss just keeps the old behavior.
+
+// Words that make an instruction point at the plan artifact itself.
+// The latin terms need non-letter edges so "explain"/"airplane"/
+// "planning" do not count; the Japanese terms are unambiguous.
+const PLAN_WORD_RE =
+  /\bWBS\b|計画ファイル|計画書|プラン|計画|(?:^|[^a-zA-Z])plan(?:[^a-zA-Z]|$)/i
+
+// Maintenance verbs: the instruction asks to tidy/fix the thing it
+// points at rather than build something new ("WBSを整理して").
+const PLAN_MAINTENANCE_RE =
+  /整理|整え|整頓|直し|直す|修正|更新|見直し|まとめ|再構成|organiz|updat|revis|tidy|clean ?up|\bfix(?:e[sd])?\b/i
+
+// Correction-intent words (L17): the user reports the plan's content is
+// wrong and expects an edit to land ("WBS番号が間違っている").
+const PLAN_CORRECTION_RE =
+  /間違|修正|直し|直す|おかしい|ずれ|違う|\bwrong\b|\bfix(?:e[sd])?\b|\bcorrect(?:ion|ed|ing)?\b|\bmistake\b/i
+
+// The first file the instruction names that is NOT a plan file, or
+// null. Naming real code ("planに沿ってindex.htmlを作って") means the
+// instruction asks for code work even when it also mentions the plan.
+export function namedNonPlanRef(userText: string): string | null {
+  return itemFileRefs(userText).find(r => !isPlanFileName(r)) ?? null
+}
+
+const namedPlanRef = (userText: string): string | null =>
+  itemFileRefs(userText).find(isPlanFileName) ?? null
+
+// L16: does the instruction ask to maintain the plan file? BOTH a plan
+// reference (a named plan file, or a plan word like "WBS"/"計画") and a
+// maintenance verb are required. `namedPlan` is the file ref as written
+// (e.g. "docs/plan.md") when the instruction names one.
+export function planMaintenanceScope(userText: string): { namedPlan?: string } | null {
+  if (!PLAN_MAINTENANCE_RE.test(userText)) return null
+  if (namedNonPlanRef(userText)) return null
+  const namedPlan = namedPlanRef(userText)
+  if (!namedPlan && !PLAN_WORD_RE.test(userText)) return null
+  return { namedPlan: namedPlan ?? undefined }
+}
+
+// L17: does the instruction point out an error in the plan? Same
+// plan-reference requirement as the scope check - a generic "fix the
+// error" request must not trigger a missing-plan-edit warning.
+export function planCorrectionRequest(userText: string): boolean {
+  if (!PLAN_CORRECTION_RE.test(userText)) return false
+  if (namedNonPlanRef(userText)) return false
+  return namedPlanRef(userText) !== null || PLAN_WORD_RE.test(userText)
+}

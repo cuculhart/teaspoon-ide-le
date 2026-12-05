@@ -504,5 +504,17 @@
   "Stop here": "ここで停止",
   "Stopped at phase transition": "フェーズ移行で停止",
   "Stopped: the user chose not to proceed to the next plan phase.": "停止しました: ユーザーが次の計画フェーズへの移行を承認しませんでした。",
-  "Completion mark without a verified change": "検証済みの変更なしで完了マーク"
+  "Completion mark without a verified change": "検証済みの変更なしで完了マーク",
+  "Outside the plan-file scope of this run": "このランのスコープ外（計画ファイルのみ変更可）",
+  "The fix you pointed out was not applied to {path}.": "指摘された修正が {path} に適用されていません。",
+  "Run result: {reason} - {steps} step(s), {applied}/{attempted} change(s) applied ({files}){warned}": "ラン結果: {reason} - {steps} ステップ、変更適用 {applied}/{attempted} 件（{files}）{warned}",
+  "Completed": "完了",
+  "Stopped by user": "ユーザーが停止",
+  "Stopped at a boundary": "区切りで停止",
+  "Stopped: repeated identical replies": "繰り返し検出で停止",
+  "Stopped: context window exhausted": "コンテキスト枯渇で停止",
+  "Stopped: step limit reached": "ステップ上限で停止",
+  "no file changes": "変更ファイルなし",
+  "{n} files": "{n} ファイル",
+  "warnings issued": "警告あり"
 }
